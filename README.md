@@ -4,7 +4,7 @@
 
 Floppy Arcade is a free Windows game launcher for a USB floppy drive. Every game gets its own floppy disk. Push the disk into the drive and the game starts on your PC. Eject it and you are back at your library.
 
-Website and docs: https://floppyarcade.example *(replace with your domain)*
+Website and docs: https://floppyarcade.site
 
 ## What it does
 
@@ -108,7 +108,7 @@ The printable files are in the `hardware/` folder (STL, dimensions in millimetre
 
 The three lid files share the same coordinates. Load them into your slicer together so they line up, and give each file its own colour (black, white and red). The white and red parts are 1 mm thick and sit on top of the black plate.
 
-Print settings, the parts list for the electronics and the assembly steps are not written down yet. *(Add them here once you have them.)*
+Print settings, the parts list for the electronics and the assembly steps are not written down yet.
 
 ## Troubleshooting
 
@@ -126,7 +126,7 @@ Bug reports, ideas and pull requests are welcome. Please open an issue first for
 ## Licence
 
 - **Code:** MIT. See `LICENSE`.
-- **3D files and other hardware designs:** Creative Commons Attribution-NonCommercial-ShareAlike 4.0 `hardware/LICENSE`.
+- **3D files and other hardware designs:** Creative Commons Attribution-NonCommercial-ShareAlike 4.0. See `hardware/LICENSE`.
 
 ## Credits
 
