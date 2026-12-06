@@ -1,0 +1,9 @@
+# build output
+FloppyArcade.exe
+*.obj
+*.pdb
+
+# never commit personal keys or data
+steam.cfg
+library.json*
+error.log
