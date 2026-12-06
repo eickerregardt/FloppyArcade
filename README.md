@@ -125,8 +125,7 @@ Bug reports, ideas and pull requests are welcome. Please open an issue first for
 
 ## Licence
 
-- **Code:** MIT. See `LICENSE`.
-- **3D files and other hardware designs:** Creative Commons Attribution-NonCommercial-ShareAlike 4.0. See `hardware/LICENSE`.
+All rights reserved. The software and 3D hardware files are provided for **personal, non-commercial use only**—you may not sell or redistribute them. See `LICENSE` and `hardware/LICENSE`.
 
 ## Credits
 
