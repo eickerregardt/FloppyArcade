@@ -30,7 +30,7 @@ Floppy Arcade is Windows only.
 
 ## Quick start
 
-1. Download the latest release from the **Releases** page and unzip it anywhere. *(Releases are coming soon. Until then, see "Build from source" below.)*
+1. Download the latest release from the **Releases** page and unzip it anywhere.
 2. Run `FloppyArcade.exe`. Windows may warn that the app is from an unknown publisher because it is not code signed. Choose **More info**, then **Run anyway**.
 3. Put a floppy in the drive. If your drive is not `A:`, change the drive letter in **Settings**.
 4. Click **Add game**, pick the game's file or launcher link, and give it a title. Or use **Import games** to add your Steam, Epic and GOG games in one go.
