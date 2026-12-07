@@ -1288,6 +1288,7 @@ namespace FloppyArcade
         public string Path;         // what gets launched
         public string InstallDir;
         public string Exe;          // used for icon art
+        public string Args;         // launch arguments (Riot games start through the Riot Client)
         public override string ToString() { return "[" + Source + "]  " + Title; }
     }
 
@@ -1301,24 +1302,175 @@ namespace FloppyArcade
         [DataMember] public string CatalogItemId;
         [DataMember] public string AppName;
         [DataMember] public bool bIsIncompleteInstall;
+        [DataMember] public List<string> AppCategories;     // "games" for games; add-ons and tools differ
+        [DataMember] public string MainGameAppName;         // differs from AppName for add-ons (DLC)
     }
 
     static class Importer
     {
+        public static string Report = "";      // what each scanner found (or why not); shown in the import window
+        static List<string> notes = new List<string>();
+
         public static List<Found> Scan()
         {
             List<Found> all = new List<Found>();
-            try { ScanSteam(all); } catch (Exception ex) { Data.Log("steam scan failed", ex); }
-            try { ScanEpic(all); } catch (Exception ex2) { Data.Log("epic scan failed", ex2); }
-            try { ScanGog(all); } catch (Exception ex3) { Data.Log("gog scan failed", ex3); }
+            notes = new List<string>();
+            Step("Steam", all, ScanSteam);
+            Step("Epic", all, ScanEpic);
+            Step("GOG", all, ScanGog);
+            Step("Riot", all, ScanRiot);
+            Step("Ubisoft", all, ScanUbisoft);
+            Step("EA", all, ScanEA);
+            Step("Battle.net", all, ScanBlizzard);
+            Step("HoYoverse", all, ScanHoyo);
             all.Sort(delegate(Found a, Found b) { return string.Compare(a.Title, b.Title, StringComparison.OrdinalIgnoreCase); });
+            Report = string.Join(Environment.NewLine, notes.ToArray());
             return all;
+        }
+
+        static void Step(string name, List<Found> all, Action<List<Found>> scan)
+        {
+            int before = all.Count;
+            try { scan(all); }
+            catch (Exception ex)
+            {
+                Data.Log(name + " scan failed", ex);
+                notes.Add(name + ": the scan failed (" + ex.Message + ")");
+                return;
+            }
+            int n = all.Count - before;
+            bool said = notes.Exists(delegate(string t) { return t.StartsWith(name + ":", StringComparison.Ordinal); });
+            if (!said) notes.Add(name + ": " + (n == 0 ? "nothing found" : n + (n == 1 ? " game" : " games") + " found"));
+        }
+
+        static bool HasPath(List<Found> all, string path)
+        {
+            return all.Exists(delegate(Found f) { return string.Equals(f.Path, path, StringComparison.OrdinalIgnoreCase); });
+        }
+
+        // ---- helpers shared by the scanners
+        class Uninst { public string Name, Publisher, InstallLocation, InstallPath, DisplayIcon; }
+
+        // everything Windows lists under "installed apps" (machine and user, 64 and 32 bit)
+        static List<Uninst> Uninstalls()
+        {
+            List<Uninst> res = new List<Uninst>();
+            string[] paths = { @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" };
+            RegistryKey[] hives = { Registry.LocalMachine, Registry.CurrentUser };
+            foreach (RegistryKey hive in hives)
+            {
+                foreach (string path in paths)
+                {
+                    using (RegistryKey k = hive.OpenSubKey(path))
+                    {
+                        if (k == null) continue;
+                        foreach (string sub in k.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using (RegistryKey sk = k.OpenSubKey(sub))
+                                {
+                                    if (sk == null) continue;
+                                    object sys = sk.GetValue("SystemComponent");
+                                    if (sys != null && sys.ToString() == "1") continue;
+                                    if (sk.GetValue("ParentKeyName") != null) continue;      // updates and patches
+                                    Uninst u = new Uninst();
+                                    u.Name = sk.GetValue("DisplayName") as string;
+                                    if (string.IsNullOrEmpty(u.Name)) continue;
+                                    u.Publisher = sk.GetValue("Publisher") as string;
+                                    u.InstallLocation = sk.GetValue("InstallLocation") as string;
+                                    u.InstallPath = sk.GetValue("InstallPath") as string;
+                                    u.DisplayIcon = sk.GetValue("DisplayIcon") as string;
+                                    res.Add(u);
+                                }
+                            }
+                            catch (Exception) { }      // one unreadable entry must not stop the scan
+                        }
+                    }
+                }
+            }
+            return res;
+        }
+
+        // the exe a "DisplayIcon" value points to ("C:\x\game.exe,0" or quoted), or null
+        static string IconExe(string icon)
+        {
+            if (string.IsNullOrEmpty(icon)) return null;
+            string t = icon.Trim();
+            if (t.StartsWith("\""))
+            {
+                int q = t.IndexOf('"', 1);
+                if (q > 0) t = t.Substring(1, q - 1);
+            }
+            else
+            {
+                int c = t.LastIndexOf(',');
+                if (c > 0) t = t.Substring(0, c);
+            }
+            t = t.Trim().Trim('"');
+            if (!t.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return null;
+            if (Regex.IsMatch(System.IO.Path.GetFileName(t), "(?i)unins|uninstall|setup|install")) return null;
+            return File.Exists(t) ? t : null;
+        }
+
+        // the biggest exe in a folder (and its sub folders one level down) that does not look like a helper: almost always the game
+        public static string BestExe(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return null;
+            string best = null;
+            long bestLen = -1;
+            List<string> dirs = new List<string>();
+            dirs.Add(dir);
+            try { dirs.AddRange(Directory.GetDirectories(dir)); }
+            catch (Exception) { }      // a folder we cannot list is simply skipped
+            foreach (string d in dirs)
+            {
+                string[] exes;
+                try { exes = Directory.GetFiles(d, "*.exe"); }
+                catch (Exception) { continue; }
+                foreach (string e in exes)
+                {
+                    string n = System.IO.Path.GetFileName(e);
+                    if (Regex.IsMatch(n, "(?i)unins|setup|install|crash|report|redist|dxsetup|updater|helper|cef|notification")) continue;
+                    long len;
+                    try { len = new FileInfo(e).Length; }
+                    catch (Exception) { continue; }
+                    if (len > bestLen) { best = e; bestLen = len; }
+                }
+            }
+            return best;
+        }
+
+        // other installed programs, for the "also list other installed programs" option: noisy, so the obvious non-games are filtered out
+        public static List<Found> ScanPrograms()
+        {
+            List<Found> res = new List<Found>();
+            Dictionary<string, bool> seen = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            string noise = "(?i)redistributable|runtime|driver|update|hotfix|\\bsdk\\b|visual c\\+\\+|\\.net |webview|vulkan|framework|^microsoft |^windows |directx|codec|language pack|^steam$|epic games launcher|battle\\.net|ubisoft connect|gog galaxy|^ea app|riot client|discord|nvidia|geforce|^intel|^amd |realtek|chrome|firefox|edge|office|onedrive";
+            string pubNoise = "(?i)^microsoft|nvidia|intel|advanced micro|realtek|adobe|google|mozilla|oracle|python|valve$";
+            foreach (Uninst u in Uninstalls())
+            {
+                if (Regex.IsMatch(u.Name, noise) || Regex.IsMatch(u.Publisher ?? "", pubNoise)) continue;
+                string exe = IconExe(u.DisplayIcon);
+                if (exe == null) exe = BestExe(!string.IsNullOrEmpty(u.InstallLocation) ? u.InstallLocation : u.InstallPath);
+                if (exe == null || seen.ContainsKey(exe)) continue;
+                seen[exe] = true;
+                Found fd = new Found();
+                fd.Source = "Program";
+                fd.Title = u.Name;
+                fd.Path = exe;
+                fd.Exe = exe;
+                fd.InstallDir = System.IO.Path.GetDirectoryName(exe);
+                res.Add(fd);
+            }
+            res.Sort(delegate(Found a, Found b) { return string.Compare(a.Title, b.Title, StringComparison.OrdinalIgnoreCase); });
+            return res;
         }
 
         static void ScanSteam(List<Found> all)
         {
             string root = Data.SteamRoot();
-            if (root == null) return;
+            if (root == null) { notes.Add("Steam: Steam was not found on this PC"); return; }
             List<string> libs = new List<string>();
             libs.Add(root);
             string vdf = System.IO.Path.Combine(root, "steamapps\\libraryfolders.vdf");
@@ -1366,9 +1518,24 @@ namespace FloppyArcade
 
         static void ScanEpic(List<Found> all)
         {
-            string dir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Epic\\EpicGamesLauncher\\Data\\Manifests");
-            if (!Directory.Exists(dir)) return;
-            foreach (string f in Directory.GetFiles(dir, "*.item"))
+            List<string> dirs = new List<string>();
+            dirs.Add(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Epic\\EpicGamesLauncher\\Data\\Manifests"));
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\Epic Games\EpicGamesLauncher"))
+                {
+                    string ad = k == null ? null : k.GetValue("AppDataPath") as string;
+                    if (!string.IsNullOrEmpty(ad)) dirs.Add(System.IO.Path.Combine(ad, "Manifests"));
+                }
+            }
+            catch (Exception ex) { Data.Log("could not read the Epic launcher location", ex); }
+            string dir = null;
+            foreach (string d in dirs) if (Directory.Exists(d)) { dir = d; break; }
+            if (dir == null) { notes.Add("Epic: the launcher data was not found (looked in " + string.Join(" and ", dirs.ToArray()) + ")"); return; }
+
+            string[] files = Directory.GetFiles(dir, "*.item");
+            int added = 0, skipped = 0, bad = 0;
+            foreach (string f in files)
             {
                 try
                 {
@@ -1377,30 +1544,46 @@ namespace FloppyArcade
                     {
                         it = (EpicItem)new DataContractJsonSerializer(typeof(EpicItem)).ReadObject(fs);
                     }
-                    if (it == null || string.IsNullOrEmpty(it.DisplayName) || it.bIsIncompleteInstall) continue;
-                    if (string.IsNullOrEmpty(it.LaunchExecutable)) continue;      // add-ons and tools
+                    if (it == null || string.IsNullOrEmpty(it.DisplayName) || it.bIsIncompleteInstall) { skipped++; continue; }
+                    // a game is anything in the "games" category; when a manifest has no categories, a launch exe is the sign
+                    bool isGame = false;
+                    bool addon = false;
+                    if (it.AppCategories != null)
+                    {
+                        foreach (string c in it.AppCategories)
+                        {
+                            if (string.Equals(c, "games", StringComparison.OrdinalIgnoreCase)) isGame = true;
+                            if (string.Equals(c, "addons", StringComparison.OrdinalIgnoreCase)) addon = true;
+                        }
+                    }
+                    if (!isGame && !addon && !string.IsNullOrEmpty(it.LaunchExecutable)) isGame = true;
+                    if (!isGame) { skipped++; continue; }
+                    if (!string.IsNullOrEmpty(it.MainGameAppName) && !string.IsNullOrEmpty(it.AppName)
+                        && !string.Equals(it.MainGameAppName, it.AppName, StringComparison.OrdinalIgnoreCase)) { skipped++; continue; }      // DLC
                     Found fd = new Found();
                     fd.Source = "Epic";
                     fd.Title = it.DisplayName;
                     fd.InstallDir = it.InstallLocation;
-                    if (!string.IsNullOrEmpty(it.InstallLocation))
+                    if (!string.IsNullOrEmpty(it.InstallLocation) && !string.IsNullOrEmpty(it.LaunchExecutable))
                         fd.Exe = System.IO.Path.Combine(it.InstallLocation, it.LaunchExecutable);
                     if (!string.IsNullOrEmpty(it.CatalogNamespace) && !string.IsNullOrEmpty(it.CatalogItemId) && !string.IsNullOrEmpty(it.AppName))
                         fd.Path = "com.epicgames.launcher://apps/" + it.CatalogNamespace + "%3A" + it.CatalogItemId + "%3A" + it.AppName + "?action=launch&silent=true";
                     else
                         fd.Path = fd.Exe;
-                    if (string.IsNullOrEmpty(fd.Path)) continue;
+                    if (string.IsNullOrEmpty(fd.Path)) { skipped++; continue; }
                     all.Add(fd);
+                    added++;
                 }
-                catch (Exception ex) { Data.Log("epic manifest unreadable: " + f, ex); }
+                catch (Exception ex) { bad++; Data.Log("epic manifest unreadable: " + f, ex); }
             }
+            notes.Add("Epic: " + files.Length + " manifest files, " + added + " games found, " + skipped + " skipped (add-ons, tools, unfinished installs)" + (bad > 0 ? ", " + bad + " unreadable (see the error log)" : ""));
         }
 
         static void ScanGog(List<Found> all)
         {
             using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\GOG.com\Games"))
             {
-                if (k == null) return;
+                if (k == null) { notes.Add("GOG: GOG Galaxy was not found on this PC"); return; }
                 foreach (string sub in k.GetSubKeyNames())
                 {
                     using (RegistryKey gk = k.OpenSubKey(sub))
@@ -1421,22 +1604,228 @@ namespace FloppyArcade
                 }
             }
         }
+
+        // ---- Riot Games: Valorant, League of Legends, ... start through the Riot Client with arguments
+        static void ScanRiot(List<Found> all)
+        {
+            string rg = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Riot Games");
+            if (!Directory.Exists(rg)) { notes.Add("Riot: Riot Games was not found on this PC"); return; }
+            string client = null;
+            string inst = System.IO.Path.Combine(rg, "RiotClientInstalls.json");
+            if (File.Exists(inst))
+            {
+                string t = File.ReadAllText(inst);
+                string[] keys = { "rc_live", "rc_default" };
+                foreach (string key in keys)
+                {
+                    Match m = Regex.Match(t, "\"" + key + "\"\\s*:\\s*\"([^\"]+)\"");
+                    if (!m.Success) continue;
+                    string pth = m.Groups[1].Value.Replace("\\\\", "\\").Replace("\\/", "/");
+                    if (File.Exists(pth)) { client = pth; break; }
+                }
+            }
+            if (client == null) { notes.Add("Riot: the Riot Client was not found (RiotClientInstalls.json is missing or points to a missing file)"); return; }
+            string meta = System.IO.Path.Combine(rg, "Metadata");
+            int n = 0;
+            if (Directory.Exists(meta))
+            {
+                foreach (string dir in Directory.GetDirectories(meta))
+                {
+                    string name = System.IO.Path.GetFileName(dir);              // for example valorant.live
+                    int dot = name.LastIndexOf('.');
+                    if (dot <= 0) continue;
+                    string product = name.Substring(0, dot), patch = name.Substring(dot + 1);
+                    if (product == "riot_client") continue;
+                    string[] ys = Directory.GetFiles(dir, "*.product_settings.yaml");
+                    if (ys.Length == 0) continue;
+                    Match mp = Regex.Match(File.ReadAllText(ys[0]), "product_install_full_path:\\s*\"?([^\"\\r\\n]+)\"?");
+                    string installDir = mp.Success ? mp.Groups[1].Value.Trim().Replace('/', '\\') : null;
+                    if (installDir == null || !Directory.Exists(installDir)) continue;       // left over from an uninstalled game
+                    string title = product == "valorant" ? "VALORANT" : product == "league_of_legends" ? "League of Legends" : product == "bacon" ? "Legends of Runeterra" : product.Replace('_', ' ');
+                    Found fd = new Found();
+                    fd.Source = "Riot";
+                    fd.Title = title;
+                    fd.Path = client;
+                    fd.Exe = client;
+                    fd.Args = "--launch-product=" + product + " --launch-patchline=" + patch;
+                    fd.InstallDir = installDir;
+                    all.Add(fd);
+                    n++;
+                }
+            }
+            notes.Add("Riot: " + n + (n == 1 ? " game" : " games") + " found");
+        }
+
+        // ---- Ubisoft Connect: installs are listed in the registry and start with a uplay:// link
+        static void ScanUbisoft(List<Found> all)
+        {
+            string[] keys = { @"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs", @"SOFTWARE\Ubisoft\Launcher\Installs" };
+            int n = 0;
+            foreach (string kp in keys)
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(kp))
+                {
+                    if (k == null) continue;
+                    foreach (string id in k.GetSubKeyNames())
+                    {
+                        using (RegistryKey gk = k.OpenSubKey(id))
+                        {
+                            if (gk == null) continue;
+                            string dir = gk.GetValue("InstallDir") as string;
+                            int gid;
+                            if (string.IsNullOrEmpty(dir) || !int.TryParse(id, out gid)) continue;
+                            dir = dir.Replace('/', '\\').TrimEnd('\\');
+                            if (!Directory.Exists(dir)) continue;
+                            string link = "uplay://launch/" + gid + "/0";
+                            if (HasPath(all, link)) continue;
+                            Found fd = new Found();
+                            fd.Source = "Ubisoft";
+                            fd.Title = System.IO.Path.GetFileName(dir);
+                            fd.InstallDir = dir;
+                            fd.Exe = BestExe(dir);
+                            fd.Path = link;
+                            all.Add(fd);
+                            n++;
+                        }
+                    }
+                }
+            }
+            if (n == 0) notes.Add("Ubisoft: no Ubisoft Connect games found");
+        }
+
+        // ---- EA app: older EA games are registered with their install folder
+        static void ScanEA(List<Found> all)
+        {
+            string[] keys = { @"SOFTWARE\WOW6432Node\EA Games", @"SOFTWARE\EA Games", @"SOFTWARE\WOW6432Node\Electronic Arts" };
+            int n = 0;
+            foreach (string kp in keys)
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(kp))
+                {
+                    if (k == null) continue;
+                    foreach (string sub in k.GetSubKeyNames())
+                    {
+                        using (RegistryKey gk = k.OpenSubKey(sub))
+                        {
+                            if (gk == null) continue;
+                            string dir = (gk.GetValue("Install Dir") ?? gk.GetValue("InstallDir")) as string;
+                            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
+                            string exe = BestExe(dir);
+                            if (exe == null || HasPath(all, exe)) continue;
+                            Found fd = new Found();
+                            fd.Source = "EA";
+                            fd.Title = sub;
+                            fd.Path = exe;
+                            fd.Exe = exe;
+                            fd.InstallDir = dir;
+                            all.Add(fd);
+                            n++;
+                        }
+                    }
+                }
+            }
+            if (n == 0) notes.Add("EA: no EA games found (games installed with the newer EA app may only appear under 'other installed programs')");
+        }
+
+        // ---- Battle.net: Blizzard games are listed in Windows' installed apps
+        static void ScanBlizzard(List<Found> all)
+        {
+            int n = 0;
+            foreach (Uninst u in Uninstalls())
+            {
+                if (!Regex.IsMatch(u.Publisher ?? "", "(?i)blizzard")) continue;
+                if (Regex.IsMatch(u.Name, "(?i)^battle\\.net")) continue;
+                string exe = BestExe(!string.IsNullOrEmpty(u.InstallLocation) ? u.InstallLocation : u.InstallPath);
+                if (exe == null || HasPath(all, exe)) continue;
+                Found fd = new Found();
+                fd.Source = "Battle.net";
+                fd.Title = u.Name;
+                fd.Path = exe;
+                fd.Exe = exe;
+                fd.InstallDir = System.IO.Path.GetDirectoryName(exe);
+                all.Add(fd);
+                n++;
+            }
+            if (n == 0) notes.Add("Battle.net: no Blizzard games found");
+        }
+
+        // ---- HoYoverse: Genshin Impact, Honkai: Star Rail, Zenless Zone Zero ... are found by their exe names
+        static void FindNamed(string root, Dictionary<string, string> known, int depth, List<string[]> hits)
+        {
+            if (depth < 0 || !Directory.Exists(root)) return;
+            try
+            {
+                foreach (string f in Directory.GetFiles(root, "*.exe"))
+                {
+                    string t;
+                    if (known.TryGetValue(System.IO.Path.GetFileName(f).ToLowerInvariant(), out t)) hits.Add(new string[] { f, t });
+                }
+                foreach (string d in Directory.GetDirectories(root)) FindNamed(d, known, depth - 1, hits);
+            }
+            catch (Exception) { }      // protected folders are skipped
+        }
+
+        static void ScanHoyo(List<Found> all)
+        {
+            Dictionary<string, string> known = new Dictionary<string, string>();
+            known["genshinimpact.exe"] = "Genshin Impact";
+            known["yuanshen.exe"] = "Genshin Impact";
+            known["starrail.exe"] = "Honkai: Star Rail";
+            known["zenlesszonezero.exe"] = "Zenless Zone Zero";
+            known["bh3.exe"] = "Honkai Impact 3rd";
+            List<string> roots = new List<string>();
+            foreach (Uninst u in Uninstalls())
+            {
+                if (!Regex.IsMatch((u.Name ?? "") + " " + (u.Publisher ?? ""), "(?i)genshin|star rail|zenless|honkai|hoyoplay|mihoyo|hoyoverse|cognosphere")) continue;
+                if (!string.IsNullOrEmpty(u.InstallLocation)) roots.Add(u.InstallLocation);
+                if (!string.IsNullOrEmpty(u.InstallPath)) roots.Add(u.InstallPath);
+                string ie = IconExe(u.DisplayIcon);
+                if (ie != null) roots.Add(System.IO.Path.GetDirectoryName(ie));
+            }
+            foreach (DriveInfo di in DriveInfo.GetDrives())
+            {
+                if (di.DriveType != DriveType.Fixed) continue;
+                string r = di.RootDirectory.FullName;
+                string[] names = { "HoYoPlay", "Program Files\\HoYoPlay", "Genshin Impact", "Program Files\\Genshin Impact", "Star Rail", "Program Files\\Star Rail" };
+                foreach (string nm in names) roots.Add(System.IO.Path.Combine(r, nm));
+            }
+            List<string[]> hits = new List<string[]>();
+            foreach (string root in roots) FindNamed(root, known, 3, hits);
+            int n = 0;
+            foreach (string[] h in hits)
+            {
+                if (HasPath(all, h[0])) continue;
+                Found fd = new Found();
+                fd.Source = "HoYoverse";
+                fd.Title = h[1];
+                fd.Path = h[0];
+                fd.Exe = h[0];
+                fd.InstallDir = System.IO.Path.GetDirectoryName(h[0]);
+                all.Add(fd);
+                n++;
+            }
+            if (n == 0) notes.Add("HoYoverse: no HoYoverse games found");
+        }
     }
 
     class ImportForm : Form
     {
         public List<Found> Chosen = new List<Found>();
-        List<Found> items;
+        List<Found> items;       // games found in the launchers
+        List<Found> extra;       // other installed programs (optional)
+        List<Found> shown = new List<Found>();
         CheckedListBox list;
+        CheckBox cOther;
 
-        public ImportForm(List<Found> found)
+        public ImportForm(List<Found> found, List<Found> others)
         {
             items = found;
+            extra = others;
             Text = "Import games";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(560, 520);
+            ClientSize = new Size(560, 540);
             BackColor = Ui.Bg; ForeColor = Ui.Text;
 
             Label l = Ui.MakeLabel("Tick the games to add to your library. Art is fetched automatically where possible.", 24, 20);
@@ -1447,7 +1836,6 @@ namespace FloppyArcade
             list.BorderStyle = BorderStyle.FixedSingle;
             list.CheckOnClick = true;
             list.Font = new Font("Segoe UI", 10f);
-            foreach (Found f in items) list.Items.Add(f.ToString(), false);
             Controls.Add(list);
 
             Button bAll = Ui.MakeBtn("Select all", 24, 428, 110, 32, false);
@@ -1456,17 +1844,45 @@ namespace FloppyArcade
             bNone.Click += delegate { for (int i = 0; i < list.Items.Count; i++) list.SetItemChecked(i, false); };
             Controls.Add(bAll); Controls.Add(bNone);
 
-            Button ok = Ui.MakeBtn("Import", 330, 476, 116, 32, true);
-            Button cancel = Ui.MakeBtn("Cancel", 454, 476, 82, 32, false);
+            cOther = new CheckBox();
+            cOther.Text = "Also list other installed programs (" + extra.Count + ")";
+            cOther.SetBounds(270, 434, 270, 24);
+            cOther.ForeColor = Ui.Text; cOther.BackColor = Ui.Bg;
+            cOther.Checked = items.Count == 0;
+            cOther.CheckedChanged += delegate { Rebuild(); };
+            Controls.Add(cOther);
+
+            Button bInfo = Ui.MakeBtn("Scan details...", 24, 492, 130, 32, false);
+            bInfo.Click += delegate { MessageBox.Show(this, Importer.Report, "What each launcher scan found"); };
+            Controls.Add(bInfo);
+
+            Button ok = Ui.MakeBtn("Import", 330, 492, 116, 32, true);
+            Button cancel = Ui.MakeBtn("Cancel", 454, 492, 82, 32, false);
             ok.Click += delegate
             {
-                for (int i = 0; i < items.Count; i++)
-                    if (list.GetItemChecked(i)) Chosen.Add(items[i]);
+                for (int i = 0; i < shown.Count; i++)
+                    if (list.GetItemChecked(i)) Chosen.Add(shown[i]);
                 DialogResult = DialogResult.OK;
             };
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; };
             Controls.Add(ok); Controls.Add(cancel);
             AcceptButton = ok; CancelButton = cancel;
+            Rebuild();
+        }
+
+        void Rebuild()
+        {
+            // keep the ticks the user already made
+            Dictionary<Found, bool> ticked = new Dictionary<Found, bool>();
+            for (int i = 0; i < shown.Count; i++) ticked[shown[i]] = list.GetItemChecked(i);
+            shown = new List<Found>(items);
+            if (cOther.Checked) shown.AddRange(extra);
+            list.Items.Clear();
+            foreach (Found f in shown)
+            {
+                bool was;
+                list.Items.Add(f.ToString(), ticked.TryGetValue(f, out was) && was);
+            }
         }
     }
 
@@ -1695,7 +2111,7 @@ namespace FloppyArcade
             Dictionary<string, double> pct = new Dictionary<string, double>();
             try
             {
-                string pj = Get("https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForGame/v0002/?gameid=" + appId);
+                string pj = Get("https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v0002/?gameid=" + appId);
                 PctReply pr;
                 using (MemoryStream ms2 = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(pj)))
                 {
@@ -1738,11 +2154,29 @@ namespace FloppyArcade
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(f));
             try { System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072; }
             catch (Exception ex) { Data.Log("could not enable TLS 1.2", ex); }
+            // Steam serves the same picture from several hosts; if one answers 404, try the others
+            List<string> urls = new List<string>();
+            urls.Add(a.Icon);
+            Match hm = Regex.Match(a.Icon, "^https?://[^/]+(/steamcommunity/public/images/apps/.+)$");
+            if (hm.Success)
+            {
+                string tail = hm.Groups[1].Value;
+                urls.Add("https://cdn.cloudflare.steamstatic.com" + tail);
+                urls.Add("https://cdn.akamai.steamstatic.com" + tail);
+                urls.Add("https://media.steampowered.com" + tail);
+            }
+            byte[] d = null;
+            Exception last = null;
             using (TimedClient wc = new TimedClient())
             {
-                byte[] d = wc.DownloadData(a.Icon);
-                File.WriteAllBytes(f, d);
+                foreach (string url in urls)
+                {
+                    try { d = wc.DownloadData(url); break; }
+                    catch (System.Net.WebException wex) { last = wex; }
+                }
             }
+            if (d == null) throw last ?? new IOException("no icon address worked");
+            File.WriteAllBytes(f, d);
         }
 
         // marks which achievements the player has unlocked; needs the API key and Steam ID.
@@ -3124,6 +3558,7 @@ chips();load();
                     else if (path == "/favicon.ico") Send(ns, 204, "image/x-icon", new byte[0], "max-age=86400");
                     else SendText(ns, 404, "Not found");
                 }
+                catch (System.IO.IOException) { }      // an idle or dropped connection (browsers open spare ones): not a problem
                 catch (Exception ex)
                 {
                     // phones dropping the connection are normal; only note the first problem
@@ -3294,6 +3729,9 @@ chips();load();
 
         protected override void OnLoad(EventArgs e)
         {
+            AllowDrop = true;
+            DragEnter += OnDragFiles;
+            DragDrop += OnDropFiles;
             base.OnLoad(e);
             if (store.Cfg.Couch)
             {
@@ -4118,22 +4556,41 @@ chips();load();
             }
         }
 
+        bool InLibrary(string path, string args)
+        {
+            return store.Games.Exists(delegate(Game gm)
+            {
+                return string.Equals(gm.Path, path, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(gm.Args ?? "", args ?? "", StringComparison.OrdinalIgnoreCase);
+            });
+        }
+
         void ImportGames()
         {
             List<Found> found;
+            List<Found> others;
             Cursor = Cursors.WaitCursor;
-            try { found = Importer.Scan(); }
+            try
+            {
+                found = Importer.Scan();
+                others = Importer.ScanPrograms();
+            }
             finally { Cursor = Cursors.Default; }
-            found.RemoveAll(delegate(Found fnd)
+            found.RemoveAll(delegate(Found fnd) { return InLibrary(fnd.Path, fnd.Args); });
+            others.RemoveAll(delegate(Found o)
             {
-                return store.Games.Exists(delegate(Game gm) { return string.Equals(gm.Path, fnd.Path, StringComparison.OrdinalIgnoreCase); });
+                if (InLibrary(o.Path, o.Args)) return true;
+                foreach (Found f in found)
+                    if (string.Equals(f.Path, o.Path, StringComparison.OrdinalIgnoreCase) || string.Equals(f.Exe, o.Path, StringComparison.OrdinalIgnoreCase)) return true;
+                return false;
             });
-            if (found.Count == 0)
+            if (found.Count == 0 && others.Count == 0)
             {
-                MessageBox.Show(this, "No new Steam, Epic or GOG games were found. (Games that are already in your library are not listed.)", "Import games");
+                MessageBox.Show(this, "No new games were found. (Games that are already in your library are not listed.)\n\n" + Importer.Report
+                    + "\n\nYou can also drag a game's .exe, shortcut or .url file onto this window, or use Add game.", "Import games");
                 return;
             }
-            ImportForm dlg = new ImportForm(found);
+            ImportForm dlg = new ImportForm(found, others);
             if (dlg.ShowDialog(this) != DialogResult.OK || dlg.Chosen.Count == 0) return;
             int n = 0;
             Cursor = Cursors.WaitCursor;
@@ -4145,6 +4602,7 @@ chips();load();
                     ng.Id = Guid.NewGuid().ToString("N");
                     ng.Title = pick.Title;
                     ng.Path = pick.Path;
+                    ng.Args = pick.Args;
                     ng.InstallDir = pick.InstallDir;
                     ng.Shell = n % Ui.ShellCols.Length;
                     try
@@ -4164,6 +4622,75 @@ chips();load();
             Data.Save(store);
             Invalidate();
             Toast("IMPORTED " + n + (n == 1 ? " GAME" : " GAMES"));
+        }
+
+        // ---- drag and drop: drop a game's .exe, shortcut or .url onto the window to add it
+        void OnDragFiles(object sender, DragEventArgs e)
+        {
+            e.Effect = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+        }
+
+        void OnDropFiles(object sender, DragEventArgs e)
+        {
+            string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (files == null) return;
+            List<string> ok = new List<string>();
+            foreach (string f in files)
+            {
+                string x = System.IO.Path.GetExtension(f).ToLowerInvariant();
+                if (x == ".exe" || x == ".lnk" || x == ".url" || x == ".bat" || x == ".cmd") ok.Add(f);
+            }
+            if (ok.Count == 0) { Toast("DROP A GAME .EXE, SHORTCUT OR .URL"); return; }
+            BeginInvoke(new MethodInvoker(delegate { AddDropped(ok); }));      // let the drag finish before a window opens
+        }
+
+        void AddDropped(List<string> files)
+        {
+            if (files.Count == 1)
+            {
+                Game g = new Game();
+                g.Id = Guid.NewGuid().ToString("N");
+                g.Title = System.IO.Path.GetFileNameWithoutExtension(files[0]);
+                g.Path = files[0];
+                GameForm f = new GameForm(g, true, LinkDiskInDrive, PrepareFloppy);
+                if (f.ShowDialog(this) == DialogResult.OK)
+                {
+                    FinishSave(g, true);
+                    selected = g;
+                    if (diskReady && g.DiskId != null && g.DiskId == ReadMarker()) inDrive = g;
+                }
+                return;
+            }
+            int n = 0;
+            Cursor = Cursors.WaitCursor;
+            try
+            {
+                foreach (string p in files)
+                {
+                    if (InLibrary(p, null)) continue;
+                    Game ng = new Game();
+                    ng.Id = Guid.NewGuid().ToString("N");
+                    ng.Title = System.IO.Path.GetFileNameWithoutExtension(p);
+                    ng.Path = p;
+                    ng.Shell = n % Ui.ShellCols.Length;
+                    try
+                    {
+                        Bitmap art = Data.AutoArt(p, null);
+                        if (art != null)
+                        {
+                            using (art) ng.Art = Data.ImportArtBitmap(ng.Id, art);
+                        }
+                    }
+                    catch (Exception ex) { Data.Log("art for " + p + " failed", ex); }
+                    store.Games.Add(ng);
+                    n++;
+                }
+            }
+            finally { Cursor = Cursors.Default; }
+            if (n == 0) { Toast("ALREADY IN YOUR LIBRARY"); return; }
+            Data.Save(store);
+            Invalidate();
+            Toast("ADDED " + n + (n == 1 ? " GAME" : " GAMES"));
         }
 
         // ---- launching
@@ -5605,7 +6132,7 @@ chips();load();
             string t = none ? "NO GAMES YET" : "NOTHING HERE";
             Px.Draw(g, t, cx - Px.Width(t, 3) / 2, y, 3, Ui.Text);
             y += 40;
-            string msg = none ? "Add a game, import from Steam / Epic / GOG, or put a new floppy in the drive." : "No games match this view.";
+            string msg = none ? "Add a game, import your installed games, drop a game file here, or put a new floppy in the drive." : "No games match this view.";
             Ui.Str(g, msg, Ui.FBody, Ui.Muted, new RectangleF(area.X, y, area.Width, 24), Ui.Center);
             if (none && !couch)
             {
